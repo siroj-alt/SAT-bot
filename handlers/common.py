@@ -15,7 +15,7 @@ router = Router()
 
 async def _welcome(bot, uid: int, name: str) -> None:
     welcome = await db.get_setting("welcome", "") or texts.DEFAULT_WELCOME
-    await bot.send_message(uid, f"Assalomu alaykum, <b>{esc(name)}</b>! 👋\n\n{esc(welcome)}",
+    await bot.send_message(uid, f"Assalomu alaykum, {esc(name)}! 👋\n\n{esc(welcome)}",
                            reply_markup=main_menu(auth.is_admin(uid)))
 
 
