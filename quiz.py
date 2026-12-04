@@ -1,0 +1,401 @@
+"""Testlar: ro'yxat, yechish (taymer bilan), natija, xatolarni ko'rish, xatolar daftari bo'yicha mashq."""
+import random
+import time
+
+from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramForbiddenError
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, Message
+
+import db
+import scoring
+import texts
+from utils import btn, esc, fmt_clock, fmt_dur, kb_of, pager, paginate, safe_delete, send_with_photo, show
+
+router = Router()
+LETTERS = "ABCDE"
+MISTAKE_BATCH = 10
+MISTAKES_TITLE = "❌ Xatolar ustida ishlash"
+
+
+# --------------------------------------------------------------------------- ro'yxat
+def _sections_kb():
+    return kb_of(*[[btn(label, f"tl:{key}:0")] for key, label in texts.SECTIONS.items()])
+
+
+async def open_menu(m: Message, state: FSMContext) -> None:
+    await m.answer("📝 <b>Testlar</b>\nBo'limni tanlang:", reply_markup=_sections_kb())
+
+
+@router.callback_query(F.data == "tmenu")
+async def back_to_sections(c: CallbackQuery) -> None:
+    await c.answer()
+    await show(c, "📝 <b>Testlar</b>\nBo'limni tanlang:", _sections_kb())
+
+
+@router.callback_query(F.data.startswith("tl:"))
+async def tests_list(c: CallbackQuery) -> None:
+    _, section, page = c.data.split(":")
+    tests = [t for t in await db.list_tests(section=section) if t["qcount"] > 0]
+    back = [btn("⬅️ Bo'limlar", "tmenu")]
+    await c.answer()
+    if not tests:
+        await show(c, f"{texts.SECTIONS.get(section, '')}\n\nHozircha testlar yo'q.", kb_of(back))
+        return
+    best = await db.best_percent_by_test(c.from_user.id)
+    chunk, page, pages = paginate(tests, int(page), 8)
+    rows = []
+    for t in chunk:
+        mark = f"✅{best[t['id']]}% " if t["id"] in best else ""
+        rows.append([btn(f"{mark}{t['title']} · {t['qcount']} savol", f"ts:{t['id']}")])
+    rows.append(pager(f"tl:{section}", page, pages))
+    rows.append(back)
+    await show(c, f"{texts.SECTIONS.get(section, '')} — testni tanlang:", kb_of(*rows))
+
+
+@router.callback_query(F.data.startswith("ts:"))
+async def test_card(c: CallbackQuery) -> None:
+    test = await db.get_test(int(c.data.split(":")[1]))
+    if not test or not test["published"]:
+        await c.answer("Test topilmadi", show_alert=True)
+        return
+    best = (await db.best_percent_by_test(c.from_user.id)).get(test["id"])
+    lines = [f"📝 <b>{esc(test['title'])}</b>", f"Bo'lim: {texts.SECTIONS.get(test['section'], '')}"]
+    if test["topic"]:
+        lines.append(f"Mavzu: {esc(test['topic'])}")
+    lines.append(f"Savollar: {test['qcount']} ta")
+    lines.append(f"⏰ Vaqt: {test['minutes']} daqiqa" if test["minutes"] else "⏰ Vaqt: cheklanmagan")
+    if best is not None:
+        lines.append(f"🏅 Sizning eng yaxshi natijangiz: {best}%")
+    await c.answer()
+    await show(c, "\n".join(lines),
+               kb_of([btn("▶️ Boshlash", f"tb:{test['id']}")], [btn("⬅️ Orqaga", f"tl:{test['section']}:0")]))
+
+
+# --------------------------------------------------------------------------- boshlash
+async def _expire_if_needed(bot: Bot, att: dict) -> bool:
+    if att["deadline"] and time.time() > att["deadline"] + 3:
+        await finish_and_show(bot, att["id"], timeout=True)
+        return True
+    return False
+
+
+async def _blocked_by_active(c: CallbackQuery, then: str) -> bool:
+    """Tugallanmagan urinish bo'lsa, davom ettirish/bekor qilishni so'raydi."""
+    active = await db.get_active_attempt(c.from_user.id)
+    if active and await _expire_if_needed(c.bot, active):
+        active = None
+    if not active:
+        return False
+    await c.answer()
+    await show(
+        c,
+        "⚠️ Sizda tugallanmagan test bor.\nDavom ettirasizmi yoki bekor qilib, yangisini boshlaymizmi?",
+        kb_of([btn("▶️ Davom etish", f"tc:{active['id']}")],
+              [btn("🗑 Bekor qilib, yangisini boshlash", f"tx:{active['id']}:{then}")]),
+    )
+    return True
+
+
+@router.callback_query(F.data.startswith("tb:"))
+async def begin_test(c: CallbackQuery) -> None:
+    tid = int(c.data.split(":")[1])
+    test = await db.get_test(tid)
+    if not test or not test["published"]:
+        await c.answer("Test mavjud emas", show_alert=True)
+        return
+    if await _blocked_by_active(c, f"t{tid}"):
+        return
+    await _launch_test(c, test)
+
+
+async def _launch_test(c: CallbackQuery, test: dict) -> None:
+    qs = await db.list_questions(test["id"])
+    if not qs:
+        await c.answer("Testda savollar yo'q", show_alert=True)
+        return
+    aid = await db.create_attempt(c.from_user.id, test["id"], "test", [q["id"] for q in qs], test["minutes"])
+    await c.answer()
+    await safe_delete(c.message)
+    info = f"🚀 <b>{esc(test['title'])}</b> boshlandi!\nSavollar: {len(qs)} ta"
+    if test["minutes"]:
+        info += f"\n⏰ Vaqt: {test['minutes']} daqiqa"
+    await c.bot.send_message(c.from_user.id, info)
+    await send_question(c.bot, await db.get_attempt(aid))
+
+
+@router.callback_query(F.data.startswith("tx:"))
+async def cancel_and_restart(c: CallbackQuery) -> None:
+    _, aid, then = c.data.split(":")
+    att = await db.get_attempt(int(aid))
+    if att and att["user_id"] == c.from_user.id and not att["finished_at"]:
+        await db.delete_attempt(att["id"])
+    if then == "m":
+        await _launch_mistakes(c)
+        return
+    test = await db.get_test(int(then[1:]))
+    if test and test["published"]:
+        await _launch_test(c, test)
+    else:
+        await c.answer("Test mavjud emas", show_alert=True)
+
+
+@router.callback_query(F.data.startswith("tc:"))
+async def continue_attempt(c: CallbackQuery) -> None:
+    att = await db.get_attempt(int(c.data.split(":")[1]))
+    if not att or att["user_id"] != c.from_user.id or att["finished_at"]:
+        await c.answer("Bu test yakunlangan", show_alert=True)
+        await safe_delete(c.message)
+        return
+    if await _expire_if_needed(c.bot, att):
+        await c.answer("⏰ Vaqt tugagan edi", show_alert=True)
+        return
+    await c.answer()
+    await safe_delete(c.message)
+    await send_question(c.bot, att)
+
+
+# --------------------------------------------------------------------------- savol berish
+async def send_question(bot: Bot, att: dict) -> None:
+    qids, cur = att["question_ids"], att["current"]
+    if cur >= len(qids):
+        await finish_and_show(bot, att["id"])
+        return
+    q = await db.get_question(qids[cur])
+    if q is None:  # admin savolni o'chirib yuborgan
+        await db.set_attempt_progress(att["id"], cur + 1)
+        att["current"] = cur + 1
+        await send_question(bot, att)
+        return
+
+    if att["test_id"]:
+        test = await db.get_test(att["test_id"])
+        title = test["title"] if test else "Test"
+    else:
+        title = MISTAKES_TITLE
+    head = f"<b>{esc(title)}</b> · {cur + 1}/{len(qids)}"
+    if qids.index(q["id"]) < cur:
+        head += " 🔁"
+    if att["deadline"]:
+        head += f"\n⏰ Tugash vaqti: <b>{fmt_clock(att['deadline'])}</b>"
+    options = "\n".join(f"<b>{LETTERS[i]})</b> {esc(o)}" for i, o in enumerate(q["options"]))
+    text = f"{head}\n\n{esc(q['text'])}\n\n{options}"
+
+    aid = att["id"]
+    answers = [btn(LETTERS[i], f"ans:{aid}:{q['id']}:{i}") for i in range(len(q["options"]))]
+    extra = []
+    if qids.count(q["id"]) == 1 and cur < len(qids) - 1:
+        extra.append(btn("⏭ O'tkazish", f"sk:{aid}:{q['id']}"))
+    extra.append(btn("🏁 Yakunlash", f"fin:{aid}"))
+    await send_with_photo(bot, att["user_id"], text, q["photo_id"], kb_of(answers, extra))
+
+
+async def _live_attempt(c: CallbackQuery, aid: int, qid: int) -> dict | None:
+    """Tugmani bosgan foydalanuvchining joriy savoli ekanini tekshiradi."""
+    att = await db.get_attempt(aid)
+    if not att or att["user_id"] != c.from_user.id or att["finished_at"]:
+        await c.answer("Bu test allaqachon yakunlangan", show_alert=True)
+        await safe_delete(c.message)
+        return None
+    if await _expire_if_needed(c.bot, att):
+        await c.answer("⏰ Vaqt tugadi!", show_alert=True)
+        await safe_delete(c.message)
+        return None
+    qids = att["question_ids"]
+    if att["current"] >= len(qids) or qids[att["current"]] != qid:
+        await c.answer("Bu savol allaqachon o'tgan")
+        await safe_delete(c.message)
+        return None
+    return att
+
+
+def feedback_text(q: dict, correct: bool) -> str:
+    if correct:
+        s = "✅ <b>To'g'ri!</b>"
+    else:
+        right = q["correct"]
+        s = f"❌ <b>Noto'g'ri.</b> To'g'ri javob: <b>{LETTERS[right]}) {esc(q['options'][right])}</b>"
+    if q["explanation"]:
+        s += f"\n\n💡 {esc(q['explanation'])}"
+    return s
+
+
+@router.callback_query(F.data.startswith("ans:"))
+async def on_answer(c: CallbackQuery) -> None:
+    _, aid, qid, idx = c.data.split(":")
+    att = await _live_attempt(c, int(aid), int(qid))
+    if not att:
+        return
+    q = await db.get_question(int(qid))
+    chosen = int(idx)
+    correct = q is not None and chosen == q["correct"]
+    if q is None or not await db.record_answer(att["id"], q["id"], chosen, correct, att["user_id"]):
+        await c.answer()
+        return
+    await db.set_attempt_progress(att["id"], att["current"] + 1)
+    att["current"] += 1
+    await c.answer()
+    await safe_delete(c.message)
+    if att["kind"] == "mistakes":  # mashq rejimi: darhol izoh ko'rsatiladi
+        await c.bot.send_message(att["user_id"], feedback_text(q, correct),
+                                 reply_markup=kb_of([btn("➡️ Keyingi", f"nx:{att['id']}")]))
+    else:
+        await send_question(c.bot, att)
+
+
+@router.callback_query(F.data.startswith("nx:"))
+async def on_next(c: CallbackQuery) -> None:
+    att = await db.get_attempt(int(c.data.split(":")[1]))
+    await c.answer()
+    await safe_delete(c.message)
+    if att and att["user_id"] == c.from_user.id and not att["finished_at"]:
+        await send_question(c.bot, att)
+
+
+@router.callback_query(F.data.startswith("sk:"))
+async def on_skip(c: CallbackQuery) -> None:
+    _, aid, qid = c.data.split(":")
+    att = await _live_attempt(c, int(aid), int(qid))
+    if not att:
+        return
+    qids = att["question_ids"] + [int(qid)]
+    await db.set_attempt_progress(att["id"], att["current"] + 1, qids)
+    att["question_ids"], att["current"] = qids, att["current"] + 1
+    await c.answer("O'tkazildi — oxirida yana qaytadi")
+    await safe_delete(c.message)
+    await send_question(c.bot, att)
+
+
+@router.callback_query(F.data.startswith("fin:"))
+async def on_finish_ask(c: CallbackQuery) -> None:
+    aid = int(c.data.split(":")[1])
+    await c.answer()
+    await c.bot.send_message(
+        c.from_user.id, "🏁 Testni hozir yakunlaysizmi? Javob berilmagan savollar xato hisoblanadi.",
+        reply_markup=kb_of([btn("✅ Ha, yakunlash", f"fy:{aid}"), btn("↩️ Davom etish", "fc")]),
+    )
+
+
+@router.callback_query(F.data == "fc")
+async def on_finish_cancel(c: CallbackQuery) -> None:
+    await c.answer()
+    await safe_delete(c.message)
+
+
+@router.callback_query(F.data.startswith("fy:"))
+async def on_finish_yes(c: CallbackQuery) -> None:
+    att = await db.get_attempt(int(c.data.split(":")[1]))
+    await c.answer()
+    await safe_delete(c.message)
+    if att and att["user_id"] == c.from_user.id and not att["finished_at"]:
+        await finish_and_show(c.bot, att["id"])
+
+
+# --------------------------------------------------------------------------- natija
+async def finish_and_show(bot: Bot, att_id: int, timeout: bool = False) -> None:
+    att = await db.finish_attempt(att_id)
+    if not att:
+        return
+    test = await db.get_test(att["test_id"]) if att["test_id"] else None
+    title = test["title"] if test else MISTAKES_TITLE
+    total, correct = att["total"], att["correct"]
+    lines = [f"🏁 <b>{esc(title)}</b> — natija"]
+    if timeout:
+        lines.append("⏰ Vaqt tugadi, test avtomatik yakunlandi.")
+    lines.append(f"✅ To'g'ri: <b>{correct}/{total}</b> ({scoring.percent(correct, total)}%)")
+    if test:
+        est, label = scoring.estimate(test["section"], correct, total)
+        if est is not None:
+            lines.append(f"📈 Taxminiy SAT bali: <b>~{est}</b> ({label} shkala)")
+    lines.append(f"⏱ Sarflangan vaqt: {fmt_dur(att['finished_at'] - att['started_at'])}")
+    rows = []
+    if correct < total:
+        rows.append([btn("❌ Xatolarni ko'rish", f"rv:{att['id']}")])
+    if test:
+        rows.append([btn("🏆 Reyting", "lb:week"), btn("📝 Boshqa testlar", f"tl:{test['section']}:0")])
+    try:
+        await bot.send_message(att["user_id"], "\n".join(lines), reply_markup=kb_of(*rows))
+    except TelegramForbiddenError:
+        await db.set_user(att["user_id"], is_blocked=1)
+
+
+@router.callback_query(F.data.startswith("rv:"))
+async def review(c: CallbackQuery) -> None:
+    att = await db.get_attempt(int(c.data.split(":")[1]))
+    if not att or att["user_id"] != c.from_user.id or not att["finished_at"]:
+        await c.answer("Natija topilmadi", show_alert=True)
+        return
+    await c.answer()
+    qids = list(dict.fromkeys(att["question_ids"]))
+    questions = await db.get_questions(qids)
+    given = await db.attempt_answers(att["id"])
+    blocks = []
+    for n, qid in enumerate(qids, 1):
+        q = questions.get(qid)
+        if not q or given.get(qid) == q["correct"]:
+            continue
+        chosen = given.get(qid)
+        mine = f"{LETTERS[chosen]}) {esc(q['options'][chosen])}" if chosen is not None else "javob berilmagan"
+        right = f"{LETTERS[q['correct']]}) {esc(q['options'][q['correct']])}"
+        body = esc(q["text"])
+        if q["photo_id"]:
+            body = "🖼 (rasmli savol)\n" + body
+        block = f"<b>{n}.</b> {body}\n❌ Sizniki: {mine}\n✅ To'g'ri: <b>{right}</b>"
+        if q["explanation"]:
+            block += f"\n💡 {esc(q['explanation'])}"
+        blocks.append(block)
+    if not blocks:
+        await c.bot.send_message(c.from_user.id, "🎉 Xato yo'q!")
+        return
+    chunk, size = [], 0
+    for block in blocks:
+        if chunk and size + len(block) > 3800:
+            await c.bot.send_message(c.from_user.id, "\n\n".join(chunk))
+            chunk, size = [], 0
+        chunk.append(block)
+        size += len(block) + 2
+    if chunk:
+        await c.bot.send_message(c.from_user.id, "\n\n".join(chunk))
+
+
+# --------------------------------------------------------------------------- xatolar daftari
+async def open_mistakes(m: Message, state: FSMContext) -> None:
+    n = await db.count_mistakes(m.from_user.id)
+    if not n:
+        await m.answer("🎉 Xatolar daftaringiz bo'sh. Testlar yechganingizda xato qilgan savollaringiz shu yerga "
+                       "tushadi, keyin ularni qayta ishlab chiqishingiz mumkin.")
+        return
+    await m.answer(
+        f"❌ <b>Xatolar daftari</b>\n\nTo'plangan xatolar: <b>{n}</b> ta.\n"
+        f"Mashqda har savoldan keyin izoh ko'rsatiladi. To'g'ri javob bergan savolingiz daftardan chiqadi.",
+        reply_markup=kb_of([btn(f"▶️ Mashq boshlash (max {MISTAKE_BATCH} ta)", "mp:start")],
+                           [btn("🗑 Daftarni tozalash", "mp:clear")]),
+    )
+
+
+@router.callback_query(F.data == "mp:start")
+async def mistakes_start(c: CallbackQuery) -> None:
+    if await _blocked_by_active(c, "m"):
+        return
+    await _launch_mistakes(c)
+
+
+async def _launch_mistakes(c: CallbackQuery) -> None:
+    ids = await db.list_mistake_ids(c.from_user.id)
+    if not ids:
+        await c.answer("Xatolar daftari bo'sh", show_alert=True)
+        return
+    random.shuffle(ids)
+    ids = ids[:MISTAKE_BATCH]
+    aid = await db.create_attempt(c.from_user.id, None, "mistakes", ids)
+    await c.answer()
+    await safe_delete(c.message)
+    await c.bot.send_message(c.from_user.id, f"🚀 <b>{MISTAKES_TITLE}</b>\nSavollar: {len(ids)} ta")
+    await send_question(c.bot, await db.get_attempt(aid))
+
+
+@router.callback_query(F.data == "mp:clear")
+async def mistakes_clear(c: CallbackQuery) -> None:
+    await db.clear_mistakes(c.from_user.id)
+    await c.answer("Daftar tozalandi")
+    await show(c, "🗑 Xatolar daftari tozalandi.")
