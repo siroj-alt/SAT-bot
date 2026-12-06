@@ -48,13 +48,15 @@ async def missing_channels(bot: Bot, user_id: int, use_cache: bool = True) -> li
     return missing
 
 
-def join_prompt(missing: list[dict]) -> tuple[str, InlineKeyboardMarkup]:
+def join_prompt(missing: list[dict], payload: str | None = None) -> tuple[str, InlineKeyboardMarkup]:
+    """payload — /start havolasidagi ma'lumot (test yoki kod): obunadan keyin o'sha ochiladi."""
     rows = []
     for c in missing:
         link = c["invite_link"] or (f"https://t.me/{c['username']}" if c["username"] else None)
         if link:
             rows.append([InlineKeyboardButton(text=f"➕ {c['title']}", url=link)])
-    rows.append([InlineKeyboardButton(text="✅ Tekshirish", callback_data="check_sub")])
+    check = "check_sub" + (f":{payload}" if payload else "")
+    rows.append([InlineKeyboardButton(text="✅ Tekshirish", callback_data=check)])
     names = "\n".join(f"• {esc(c['title'])}" for c in missing)
     text = (
         "🔒 Botdan foydalanish uchun quyidagi kanallarga obuna bo'ling:\n\n"

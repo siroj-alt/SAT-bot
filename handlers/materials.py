@@ -35,11 +35,11 @@ async def back_to_categories(c: CallbackQuery) -> None:
     await show(c, text, kb)
 
 
-def _locked(mat: dict) -> bool:
+def is_locked(mat: dict) -> bool:
     return bool(mat["available_from"]) and mat["available_from"] > config.today().isoformat()
 
 
-def _pretty_date(iso: str) -> str:
+def pretty_date(iso: str) -> str:
     return date.fromisoformat(iso).strftime("%d.%m.%Y")
 
 
@@ -55,8 +55,8 @@ async def category_view(c: CallbackQuery) -> None:
     chunk, page, pages = paginate(mats, int(page), 8)
     rows = []
     for mat in chunk:
-        if _locked(mat):
-            rows.append([btn(f"🔒 {mat['title']} — {_pretty_date(mat['available_from'])} dan", f"mi:{mat['id']}")])
+        if is_locked(mat):
+            rows.append([btn(f"🔒 {mat['title']} — {pretty_date(mat['available_from'])} dan", f"mi:{mat['id']}")])
         else:
             rows.append([btn(f"{ICONS.get(mat['kind'], '📄')} {mat['title']}", f"mi:{mat['id']}")])
     rows.append(pager(f"mc:{cat['id']}", page, pages))
@@ -89,8 +89,8 @@ async def material_open(c: CallbackQuery) -> None:
     if not mat:
         await c.answer("Material topilmadi", show_alert=True)
         return
-    if _locked(mat):
-        await c.answer(f"🔒 Bu material {_pretty_date(mat['available_from'])} kuni ochiladi", show_alert=True)
+    if is_locked(mat):
+        await c.answer(f"🔒 Bu material {pretty_date(mat['available_from'])} kuni ochiladi", show_alert=True)
         return
     await c.answer()
     await send_material(c.bot, c.from_user.id, mat)

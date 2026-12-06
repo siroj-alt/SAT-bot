@@ -19,7 +19,7 @@ class UserAndSubMiddleware(BaseMiddleware):
 
         if auth.is_admin(user.id):
             return await handler(event, data)
-        if isinstance(event, CallbackQuery) and event.data == "check_sub":
+        if isinstance(event, CallbackQuery) and (event.data or "").startswith("check_sub"):
             return await handler(event, data)
 
         bot = data["bot"]
@@ -27,7 +27,10 @@ class UserAndSubMiddleware(BaseMiddleware):
         if not missing:
             return await handler(event, data)
 
-        text, kb = subscription.join_prompt(missing)
+        payload = None
+        if isinstance(event, Message) and event.text and event.text.startswith("/start "):
+            payload = event.text.split(maxsplit=1)[1].strip()[:40]
+        text, kb = subscription.join_prompt(missing, payload)
         if isinstance(event, CallbackQuery):
             await event.answer("Avval kanallarga obuna bo'ling", show_alert=True)
         await bot.send_message(user.id, text, reply_markup=kb)

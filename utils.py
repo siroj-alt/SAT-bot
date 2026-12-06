@@ -18,13 +18,12 @@ log = logging.getLogger(__name__)
 def main_menu(is_admin: bool) -> ReplyKeyboardMarkup:
     rows = [
         [texts.BTN_TESTS, texts.BTN_MATERIALS],
-        [texts.BTN_DAILY, texts.BTN_MISTAKES],
-        [texts.BTN_RESULTS, texts.BTN_RATING],
-        [texts.BTN_SCHEDULE, texts.BTN_EXAM],
-        [texts.BTN_ASK, texts.BTN_INFO],
+        [texts.BTN_CODE, texts.BTN_DAILY],
+        [texts.BTN_MISTAKES, texts.BTN_RESULTS],
+        [texts.BTN_RATING, texts.BTN_SCHEDULE],
+        [texts.BTN_EXAM, texts.BTN_ASK],
+        [texts.BTN_INFO, texts.BTN_ADMIN] if is_admin else [texts.BTN_INFO],
     ]
-    if is_admin:
-        rows.append([texts.BTN_ADMIN])
     return ReplyKeyboardMarkup(
         keyboard=[[KeyboardButton(text=t) for t in row] for row in rows], resize_keyboard=True
     )

@@ -8,12 +8,13 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 import db
+import qparser
 import texts
 from handlers.admin_main import bg_tasks
 from handlers.filters import IsAdmin
 from handlers.quiz import LETTERS
 from qparser import parse_questions
-from states import AddQ, EditTest, NewTest
+from states import AddQ, AttachFile, EditTest, NewTest, SetKey
 from utils import btn, esc, kb_of, mass_send, pager, paginate, show
 
 log = logging.getLogger(__name__)
@@ -72,15 +73,23 @@ async def _card(tid: int) -> tuple[str, object] | None:
         f"Vaqt: {str(t['minutes']) + ' daqiqa' if t['minutes'] else 'cheklanmagan'}\n"
         f"Savollar: <b>{t['qcount']}</b>\n"
         f"Holati: {'✅ nashr qilingan' if t['published'] else '🚫 qoralama (foydalanuvchilarga ko‘rinmaydi)'}\n"
-        f"🎯 Kunlik savol manbai: {'ha' if t['daily_pool'] else 'yo‘q'}"
+        f"🎯 Kunlik savol manbai: {'ha' if t['daily_pool'] else 'yo‘q'}\n"
+        f"📎 Fayl: {'bor' if t['file_id'] else 'yo‘q'} · 🧮 Javoblar kaliti: {'ha' if t['is_key'] else 'yo‘q'}\n"
+        f"🔑 Kod: {('<code>' + t['code'] + '</code>') if t['code'] else 'yo‘q'}\n"
+        f"👁 Ro'yxatda: {'ko‘rinadi' if t['listed'] else 'yashirin (faqat kod bilan)'}"
     )
+    if not t["listed"] and not t["code"]:
+        text += "\n⚠️ Yashirin va kodsiz — hech kim bu testni ocha olmaydi."
     i = tid
     kb = kb_of(
         [btn("➕ Savol qo'shish", f"a:tq:{i}"), btn("📋 Savollar", f"a:tql:{i}:0")],
         [btn("🚫 Nashrdan olish" if t["published"] else "✅ Nashr qilish", f"a:tp:{i}")],
+        [btn("📎 Fayl", f"a:tf:{i}"), btn("🧮 Javoblar kaliti", f"a:tk:{i}")],
+        [btn("🔑 Kod", f"a:kc:t:{i}"), btn("👁 Ro'yxatda ko'rinish", f"a:tv:{i}")],
         [btn("🎯 Kunlik savol manbasi: " + ("o‘chirish" if t["daily_pool"] else "yoqish"), f"a:td:{i}")],
         [btn("✏️ Nomi", f"a:te:{i}:title"), btn("✏️ Mavzu", f"a:te:{i}:topic"), btn("⏱ Vaqt", f"a:te:{i}:minutes")],
         [btn("📊 Statistika", f"a:ts:{i}"), btn("📢 E'lon qilish", f"a:ta:{i}")],
+        *([[btn("🔗 Ulashish havolasi", f"sh:{i}")]] if t["listed"] and t["published"] else []),
         [btn("🗑 O'chirish", f"a:tx:{i}")],
         BACK_TESTS,
     )
@@ -217,6 +226,11 @@ async def edit_save(m: Message, state: FSMContext) -> None:
 @router.callback_query(F.data.startswith("a:tq:"))
 async def addq_start(c: CallbackQuery, state: FSMContext) -> None:
     tid = int(c.data.split(":")[2])
+    t = await db.get_test(tid)
+    if t and t["is_key"]:
+        await c.answer("Bu kalit testi: savol qo'shib bo'lmaydi. «🧮 Javoblar kaliti» orqali kalitni almashtiring.",
+                       show_alert=True)
+        return
     await c.answer()
     await state.set_state(AddQ.active)
     await state.update_data(test_id=tid)
@@ -283,6 +297,104 @@ async def addq_text(m: Message, state: FSMContext) -> None:
     await _ingest(m, state, m.text)
 
 
+# --------------------------------------------------------------------------- fayl, kalit, ko'rinish
+@router.callback_query(F.data.startswith("a:tv:"))
+async def toggle_listed(c: CallbackQuery) -> None:
+    tid = int(c.data.split(":")[2])
+    t = await db.get_test(tid)
+    if not t:
+        await c.answer("Test topilmadi", show_alert=True)
+        return
+    await db.update_test(tid, listed=0 if t["listed"] else 1)
+    await c.answer("Saqlandi")
+    await show(c, *(await _card(tid)))
+
+
+@router.callback_query(F.data.startswith("a:tf:"))
+async def file_start(c: CallbackQuery, state: FSMContext) -> None:
+    tid = int(c.data.split(":")[2])
+    t = await db.get_test(tid)
+    if not t:
+        await c.answer("Test topilmadi", show_alert=True)
+        return
+    await c.answer()
+    await state.set_state(AttachFile.file)
+    await state.update_data(tid=tid)
+    rows = [[btn("🗑 Faylni olib tashlash", f"a:tfx:{tid}")]] if t["file_id"] else []
+    await c.bot.send_message(
+        c.from_user.id,
+        "📎 Test faylini yuboring (PDF/hujjat yoki rasm). O'quvchi testni boshlaganda shu fayl yuboriladi.\n"
+        "Bekor qilish: /cancel",
+        reply_markup=kb_of(*rows),
+    )
+
+
+@router.message(AttachFile.file, F.document | F.photo)
+async def file_save(m: Message, state: FSMContext) -> None:
+    tid = (await state.get_data())["tid"]
+    await state.clear()
+    if m.document:
+        await db.update_test(tid, file_id=m.document.file_id, file_kind="document")
+    else:
+        await db.update_test(tid, file_id=m.photo[-1].file_id, file_kind="photo")
+    view = await _card(tid)
+    await m.answer("✅ Fayl biriktirildi.\n\n" + view[0], reply_markup=view[1])
+
+
+@router.message(AttachFile.file)
+async def file_wrong(m: Message, state: FSMContext) -> None:
+    await m.answer("❌ Hujjat (PDF, DOCX...) yoki rasm yuboring. Bekor qilish: /cancel")
+
+
+@router.callback_query(F.data.startswith("a:tfx:"))
+async def file_remove(c: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    tid = int(c.data.split(":")[2])
+    await db.update_test(tid, file_id=None, file_kind=None)
+    await c.answer("Fayl olib tashlandi")
+    view = await _card(tid)
+    await c.message.answer(view[0], reply_markup=view[1])
+
+
+@router.callback_query(F.data.startswith("a:tk:"))
+async def key_start(c: CallbackQuery, state: FSMContext) -> None:
+    tid = int(c.data.split(":")[2])
+    t = await db.get_test(tid)
+    if not t:
+        await c.answer("Test topilmadi", show_alert=True)
+        return
+    await c.answer()
+    await state.set_state(SetKey.key)
+    await state.update_data(tid=tid)
+    warn = (f"\n\n⚠️ Testda hozir <b>{t['qcount']}</b> ta savol bor — kalit yuborsangiz, hammasi o'chib, "
+            f"kalitdagi savollar bilan almashadi." if t["qcount"] else "")
+    await c.bot.send_message(
+        c.from_user.id,
+        "🧮 <b>Javoblar kaliti</b>\n\nFayldagi (PDF) savollarning to'g'ri javoblarini yuboring. "
+        "Bot har biri uchun «N-savol» yaratadi, o'quvchi javoblarini bot tekshiradi.\n\n"
+        + qparser.KEY_HELP + warn + "\n\nBekor qilish: /cancel",
+    )
+
+
+@router.message(SetKey.key, F.text)
+async def key_save(m: Message, state: FSMContext) -> None:
+    try:
+        answers = qparser.parse_answer_key(m.text)
+    except qparser.AnswerFormatError as e:
+        await m.answer(f"❌ {e}\n\n{qparser.KEY_HELP}")
+        return
+    tid = (await state.get_data())["tid"]
+    await state.clear()
+    n = await db.set_test_key(tid, answers, qparser.options_for(answers))
+    view = await _card(tid)
+    t = await db.get_test(tid)
+    note = "" if t["file_id"] else "\n📎 Endi «Fayl» tugmasi orqali test faylini biriktiring."
+    if not t["published"]:
+        note += "\n✅ Tayyor bo'lsa, «Nashr qilish» ni bosing."
+    await m.answer(f"✅ Kalit saqlandi: <b>{n}</b> ta savol ({'A–' + chr(64 + qparser.options_for(answers))}).{note}\n\n"
+                   + view[0], reply_markup=view[1])
+
+
 # --------------------------------------------------------------------------- savollar ro'yxati
 @router.callback_query(F.data.startswith("a:tql:"))
 async def questions_list(c: CallbackQuery) -> None:
@@ -311,6 +423,10 @@ async def _render_questions(c: CallbackQuery, tid: int, page: int) -> None:
 @router.callback_query(F.data.startswith("a:qd:"))
 async def question_delete(c: CallbackQuery) -> None:
     _, _, qid, tid = c.data.split(":")
+    t = await db.get_test(int(tid))
+    if t and t["is_key"]:
+        await c.answer("Kalit testida savolni o'chirib bo'lmaydi. Kalitni qayta yuklang.", show_alert=True)
+        return
     await db.delete_question(int(qid))
     await c.answer("O'chirildi")
     await _render_questions(c, int(tid), 0)

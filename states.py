@@ -43,6 +43,23 @@ class NewMat(StatesGroup):
     title = State()
     date = State()
     protect = State()
+    code = State()
+
+
+class EnterCode(StatesGroup):
+    code = State()
+
+
+class EditCode(StatesGroup):
+    value = State()
+
+
+class AttachFile(StatesGroup):
+    file = State()
+
+
+class SetKey(StatesGroup):
+    key = State()
 
 
 class AddChannel(StatesGroup):

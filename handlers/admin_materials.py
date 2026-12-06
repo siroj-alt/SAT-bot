@@ -6,7 +6,9 @@ from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
+import codes
 import db
+from handlers.admin_codes import code_link
 from handlers.filters import IsAdmin
 from handlers.materials import ICONS
 from states import NewCat, NewMat
@@ -62,13 +64,14 @@ async def _render_category(c: CallbackQuery, cid: int, page: int) -> None:
     lines = [f"📁 <b>{esc(cat['title'])}</b>", ""]
     rows = []
     for mat in chunk:
-        flags = (" 🔐" if mat["protect"] else "") + (f" 🔒{mat['available_from']}" if mat["available_from"] else "")
+        flags = ((" 🔐" if mat["protect"] else "") + (f" 🔒{mat['available_from']}" if mat["available_from"] else "")
+                 + (f" 🔑<code>{mat['code']}</code>" if mat["code"] else ""))
         lines.append(f"{ICONS.get(mat['kind'], '📄')} {esc(mat['title'])}{flags}")
-        rows.append([btn(f"🗑 {mat['title'][:40]}", f"a:md:{mat['id']}:{cid}")])
+        rows.append([btn(f"🔑 {mat['title'][:22]}", f"a:kc:m:{mat['id']}"), btn("🗑", f"a:md:{mat['id']}:{cid}")])
     if not mats:
         lines.append("Bu kategoriyada material yo'q.")
     else:
-        lines += ["", "🔐 himoyalangan · 🔒 ochilish sanasi"]
+        lines += ["", "🔐 himoyalangan · 🔒 ochilish sanasi · 🔑 kod", "Tugmalar: 🔑 — kod berish, 🗑 — o'chirish"]
     rows.append(pager(f"a:mc:{cid}", page, pages))
     rows.append([btn("➕ Material qo'shish", f"a:mnc:{cid}")])
     rows.append([btn("🗑 Kategoriyani o'chirish", f"a:mcx:{cid}")])
@@ -200,13 +203,55 @@ async def material_date(m: Message, state: FSMContext) -> None:
 
 
 @router.callback_query(NewMat.protect, F.data.in_({"a:mpy", "a:mpn"}))
-async def material_save(c: CallbackQuery, state: FSMContext) -> None:
+async def material_protect(c: CallbackQuery, state: FSMContext) -> None:
+    await state.update_data(protect=c.data == "a:mpy")
+    await state.set_state(NewMat.code)
+    await c.answer()
+    await show(
+        c,
+        "🔑 Materialga kirish kodi berasizmi? O'quvchi kodni botga yozsa, shu material chiqadi.\n\n"
+        f"Yoki o'z kodingizni yozib yuboring ({codes.CODE_RULES}).",
+        kb_of([btn("🎲 Avto kod", "a:mka")], [btn("➡️ Kodsiz", "a:mkn")]),
+    )
+
+
+async def _finish_material(bot, state: FSMContext, code: str | None) -> tuple[str, object]:
     data = await state.get_data()
     await state.clear()
-    await db.add_material(
+    mid = await db.add_material(
         data["cid"], data["title"], data.get("desc", ""), data["kind"], data.get("file_id"),
-        data.get("content"), c.data == "a:mpy", data.get("available_from"),
+        data.get("content"), data.get("protect", False), data.get("available_from"),
     )
+    text = f"✅ Material qo'shildi: <b>{esc(data['title'])}</b>"
+    if code:
+        await db.set_material_code(mid, code)
+        text += f"\n🔑 Kod: <code>{code}</code>\nHavola: {await code_link(bot, code)}"
+    return text, kb_of([btn("➕ Yana material", f"a:mnc:{data['cid']}")],
+                       [btn("📁 Kategoriya", f"a:mc:{data['cid']}:0")])
+
+
+@router.callback_query(NewMat.code, F.data == "a:mka")
+async def material_code_auto(c: CallbackQuery, state: FSMContext) -> None:
+    text, kb = await _finish_material(c.bot, state, await codes.generate())
     await c.answer("Saqlandi")
-    await show(c, f"✅ Material qo'shildi: <b>{esc(data['title'])}</b>",
-               kb_of([btn("➕ Yana material", f"a:mnc:{data['cid']}")], [btn("📁 Kategoriya", f"a:mc:{data['cid']}:0")]))
+    await show(c, text, kb)
+
+
+@router.callback_query(NewMat.code, F.data == "a:mkn")
+async def material_code_none(c: CallbackQuery, state: FSMContext) -> None:
+    text, kb = await _finish_material(c.bot, state, None)
+    await c.answer("Saqlandi")
+    await show(c, text, kb)
+
+
+@router.message(NewMat.code, F.text)
+async def material_code_custom(m: Message, state: FSMContext) -> None:
+    code = codes.normalize(m.text)
+    if not codes.is_valid(code):
+        await m.answer(f"❌ Kod mos emas. {codes.CODE_RULES}")
+        return
+    if await db.code_taken(code):
+        await m.answer("❌ Bu kod band. Boshqasini yozing.")
+        return
+    text, kb = await _finish_material(m.bot, state, code)
+    await m.answer(text, reply_markup=kb)

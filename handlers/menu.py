@@ -5,13 +5,14 @@ from aiogram.types import Message
 
 import auth
 import texts
-from handlers import admin_main, extras, materials, quiz
+from handlers import admin_main, enter_code, extras, materials, quiz
 
 router = Router()
 
 ACTIONS = {
     texts.BTN_TESTS: quiz.open_menu,
     texts.BTN_MATERIALS: materials.open_menu,
+    texts.BTN_CODE: enter_code.open_prompt,
     texts.BTN_DAILY: extras.open_daily,
     texts.BTN_MISTAKES: quiz.open_mistakes,
     texts.BTN_RESULTS: extras.open_results,

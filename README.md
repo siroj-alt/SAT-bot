@@ -6,6 +6,9 @@ Ustoz test yuklaydi, materiallarni beradi; o'quvchilar test yechadi, natijasini 
 
 **O'quvchi uchun**
 - 📝 Testlar: Reading & Writing / Math / To'liq testlar, taymer, savolni o'tkazib yuborish, erta yakunlash
+- 🔑 **Kod kiritish**: ustoz bergan kodni (masalan `SF-7K2M9`) yozsa, o'sha test yoki material ochiladi
+- 📤 **Testni ulashish**: test kartasidagi «Ulashish» tugmasi do'stlarga havola beradi
+- 📎 **Fayl + javoblar**: PDF testda fayl yuboriladi, o'quvchi javoblarini tugmalar yoki matn bilan (`1A 2B 3C...` yoki `ABCDA...`) yuboradi, bot tekshiradi
 - Natija: to'g'ri javoblar, foiz, taxminiy SAT bali, xatolar tahlili (izoh bilan)
 - ❌ Xatolar daftari: xato qilingan savollar yig'iladi, ularni qayta mashq qilish (to'g'ri yechilsa daftardan chiqadi)
 - 🎯 Kunlik savol va streak (ketma-ket kunlar)
@@ -17,7 +20,10 @@ Ustoz test yuklaydi, materiallarni beradi; o'quvchilar test yechadi, natijasini 
 **Admin uchun** (`/admin` yoki «👑 Admin panel»)
 - 📢 **Majburiy obuna**: kanal qo'shish / yoqish-o'chirish / olib tashlash / havolani o'zgartirish / bot holatini tekshirish
 - 📝 Testlar: yaratish, savol qo'shish (matn, .txt fayl, rasmli savol), nashr qilish, kunlik savol manbai, tahrirlash, o'chirish, statistika, foydalanuvchilarga e'lon
-- 📚 Materiallar: kategoriya, fayl/video/audio/rasm/matn/havola, ochilish sanasi, himoya
+- 📚 Materiallar: kategoriya, fayl/video/audio/rasm/matn/havola, ochilish sanasi, himoya, kirish kodi
+- 🔑 **Kodlar**: test va materiallarga avto yoki o'z kodingizni berish, kod havolasi (`t.me/<bot>?start=c_KOD`), o'chirish
+- 📎 **PDF test**: testga fayl biriktirish + 🧮 javoblar kaliti (`1A 2B 3C...`) yuborish — savollar avtomatik yaratiladi
+- 👁 Testni ro'yxatdan yashirish (faqat kodi borlar ocha oladi)
 - 📊 Statistika (faol foydalanuvchilar, eng ko'p yechilgan testlar, eng qiyin mavzular)
 - 📨 Hammaga e'lon yuborish (har qanday turdagi xabar)
 - 📤 Eksport (foydalanuvchilar va natijalar, CSV)
@@ -41,6 +47,23 @@ Ustoz test yuklaydi, materiallarni beradi; o'quvchilar test yechadi, natijasini 
 3. Yopiq kanal bo'lsa, bot taklif havolasini o'zi yaratadi (yaratolmasa, so'raydi).
 
 Bot kanalda admin bo'lmasa, tekshiruv ishlamaydi va foydalanuvchilar bloklanmaydi (kanal ro'yxatida «🔍 Bot holatini tekshirish» tugmasi bor). Kanalni vaqtincha o'chirib qo'yish uchun «⏸ O'chirish» tugmasi bor.
+
+## Kod, ulashish va PDF test
+
+**PDF + kalit bilan test (eng oson yo'l)**
+1. `/admin` → 📝 Testlar → ➕ Yangi test (nom, bo'lim, vaqt).
+2. Test kartasida **📎 Fayl** → PDF yoki rasm yuboring.
+3. **🧮 Javoblar kaliti** → to'g'ri javoblarni yuboring: `1A 2B 3C 4D` yoki `ABCDABCD` (5-variant uchun E ham bo'ladi).
+4. **🔑 Kod** → 🎲 Avto kod (yoki o'zingiz yozing) → **✅ Nashr qilish**.
+5. Kodni o'quvchilarga bering: ular botga kodni yozadi (yoki «🔑 Kod kiritish») — test kartasi chiqadi.
+
+O'quvchi testni boshlaganda fayl yuboriladi; javobni har savol ostidagi tugmalar bilan yoki bir xabarda matn bilan yuboradi (`1A 2B 3C...`). Javoblar to'liq bo'lmasa, bot tasdiq so'raydi (javobsiz savollar xato hisoblanadi). Kalitli testlar xatolar daftariga va kunlik savolga qo'shilmaydi.
+
+**Materialga kod**: material qo'shishda oxirgi qadamda kod so'raladi; keyin kategoriyadagi 🔑 tugmasi orqali o'zgartirish mumkin.
+
+**Ulashish**: nashr qilingan test kartasida «📤 Ulashish» — `t.me/<bot>?start=test_<id>` havola. Havola ochilganda foydalanuvchi majburiy obunadan o'tgach to'g'ri testga keladi. Yashirin testlar ulashilmaydi, ularni faqat kod ochadi.
+
+Noto'g'ri kod ko'p kiritilsa (5 daqiqada 10 marta), bot vaqtincha kutishni so'raydi.
 
 ## Savol formati
 

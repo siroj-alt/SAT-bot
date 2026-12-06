@@ -5,7 +5,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import codes  # noqa: E402
 import db  # noqa: E402
+import qparser  # noqa: E402
 import scoring  # noqa: E402
 from qparser import parse_questions  # noqa: E402
 
@@ -178,5 +180,112 @@ def test_db_flow(tmp_path):
             raise AssertionError("ruxsat etilmagan maydon o'tib ketdi")
         except ValueError:
             pass
+
+    run(go())
+
+
+def test_answer_key_parser():
+    assert qparser.parse_answer_key("1A 2B 3C 4D") == [0, 1, 2, 3]
+    assert qparser.parse_answer_key("1-A, 2-B, 3-C") == [0, 1, 2]
+    assert qparser.parse_answer_key("abcd") == [0, 1, 2, 3]
+    assert qparser.parse_answer_key("1.a 2.b") == [0, 1]
+    assert qparser.options_for([0, 1, 2]) == 4 and qparser.options_for([0, 4]) == 5
+    for bad in ("", "1-A 2-Z", "1-A 2-B 3-", "salom dunyo"):
+        try:
+            qparser.parse_answer_key(bad)
+            raise AssertionError(f"rad etilishi kerak edi: {bad!r}")
+        except qparser.AnswerFormatError:
+            pass
+    assert qparser.parse_user_answers("1-A 3-C", 3) == {0: 0, 2: 2}
+    assert qparser.parse_user_answers("ABC", 3) == {0: 0, 1: 1, 2: 2}
+    try:
+        qparser.parse_user_answers("1-F", 3)
+        raise AssertionError("F variant rad etilishi kerak")
+    except qparser.AnswerFormatError:
+        pass
+
+
+def test_codes():
+    assert codes.normalize(" sf-7k2m9 ") == "SF-7K2M9"
+    assert codes.is_valid("SF-7K2M9") and codes.is_valid("MATH_1")
+    assert not codes.is_valid("A") and not codes.is_valid("bad code") and not codes.is_valid("X" * 21)
+    codes._fails.clear()
+    for _ in range(codes.MAX_FAILS):
+        assert not codes.too_many_fails(1)
+        codes.add_fail(1)
+    assert codes.too_many_fails(1) and not codes.too_many_fails(2)
+    codes._fails.clear()
+
+
+def test_db_codes_and_keys(tmp_path):
+    async def go():
+        db.init(str(tmp_path / "k.db"))
+        t1 = await db.create_test("Mock", "full", "", 0)
+        t2 = await db.create_test("Boshqa", "math", "", 0)
+        cat = await db.add_category("Kat")
+        mid = await db.add_material(cat, "Fayl", "", "text", None, "matn", False, None)
+        code = await codes.generate()
+        assert code.startswith("SF-") and codes.is_valid(code)
+        await db.update_test(t1, code=code)
+        assert (await db.code_owner(code))["kind"] == "test"
+        assert await db.code_taken(code) and not await db.code_taken(code, "test", t1)
+        assert await db.code_taken(code, "material", mid)
+        try:  # kod ikki testda bo'lolmaydi
+            await db.update_test(t2, code=code)
+            raise AssertionError("dublikat kod o'tib ketdi")
+        except Exception as e:
+            assert not isinstance(e, AssertionError)
+        await db.update_test(t1, code=None)
+        await db.set_material_code(mid, code)
+        assert (await db.code_owner(code))["kind"] == "material"
+        assert await db.code_owner("SF-NOPE1") is None
+
+        # kalit testi
+        assert await db.set_test_key(t1, [0, 1, 2, 3, 0], 4) == 5
+        t = await db.get_test(t1)
+        assert t["is_key"] == 1 and t["qcount"] == 5
+        qs = await db.list_questions(t1)
+        assert [q["correct"] for q in qs] == [0, 1, 2, 3, 0] and qs[0]["options"] == ["A", "B", "C", "D"]
+        # kalitni almashtirish eskisini o'chiradi
+        assert await db.set_test_key(t1, [1, 1], 4) == 2 and (await db.get_test(t1))["qcount"] == 2
+        qs = await db.list_questions(t1)
+        # xato kalitli testda daftarga tushmaydi, kunlik savolga ham
+        await db.upsert_user(1, "A", None)
+        await db.update_test(t1, published=1, daily_pool=1)
+        aid = await db.create_attempt(1, t1, "test", [q["id"] for q in qs])
+        await db.record_answer(aid, qs[0]["id"], 0, False, 1)
+        assert await db.count_mistakes(1) == 0
+        assert not (set(await db.daily_pool_ids()) & {q["id"] for q in qs})
+        # yashirin test ro'yxatda ko'rinmaydi, admin ko'radi
+        assert [x["id"] for x in await db.list_tests()] == [t1]
+        await db.update_test(t1, listed=0)
+        assert await db.list_tests() == []
+        assert len(await db.list_tests(published_only=False)) == 2
+
+    run(go())
+
+
+def test_migration_keeps_old_data(tmp_path):
+    """Eski bazada (yangi ustunlarsiz) ma'lumot saqlanib, ustunlar qo'shilishi kerak."""
+    import sqlite3
+
+    path = str(tmp_path / "old.db")
+    con = sqlite3.connect(path)
+    con.executescript(
+        "CREATE TABLE tests(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, section TEXT NOT NULL,"
+        " topic TEXT NOT NULL DEFAULT '', minutes INTEGER NOT NULL DEFAULT 0, published INTEGER NOT NULL DEFAULT 0,"
+        " daily_pool INTEGER NOT NULL DEFAULT 0, created_at TEXT);"
+        "INSERT INTO tests(title, section) VALUES('Eski test', 'math');"
+        "CREATE TABLE materials(id INTEGER PRIMARY KEY AUTOINCREMENT, category_id INTEGER, title TEXT);"
+        "INSERT INTO materials(category_id, title) VALUES(1, 'Eski material');"
+    )
+    con.commit()
+    con.close()
+
+    async def go():
+        db.init(path)
+        t = (await db.list_tests(published_only=False))[0]
+        assert t["title"] == "Eski test" and t["listed"] == 1 and t["is_key"] == 0 and t["code"] is None
+        db.init(path)  # ikkinchi marta ishga tushirish xato bermaydi
 
     run(go())

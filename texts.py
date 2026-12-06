@@ -8,6 +8,7 @@ SECTIONS = {
 
 BTN_TESTS = "📝 Testlar"
 BTN_MATERIALS = "📚 Materiallar"
+BTN_CODE = "🔑 Kod kiritish"
 BTN_DAILY = "🎯 Kunlik savol"
 BTN_MISTAKES = "❌ Xatolar daftari"
 BTN_RESULTS = "📊 Natijalarim"

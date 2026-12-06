@@ -95,6 +95,21 @@ CREATE TABLE IF NOT EXISTS teacher_questions(
 """
 
 
+# Mavjud bazalarga yangi ustunlar (ALTER TABLE). Yangi bazada ham shu yerdan qo'shiladi.
+MIGRATIONS = [
+    ("tests", "code", "TEXT"),
+    ("tests", "file_id", "TEXT"),
+    ("tests", "file_kind", "TEXT"),
+    ("tests", "listed", "INTEGER NOT NULL DEFAULT 1"),
+    ("tests", "is_key", "INTEGER NOT NULL DEFAULT 0"),
+    ("materials", "code", "TEXT"),
+]
+INDEXES = """
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tests_code ON tests(code) WHERE code IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_materials_code ON materials(code) WHERE code IS NOT NULL;
+"""
+
+
 class Database:
     def __init__(self, path: str):
         if path != ":memory:":
@@ -105,6 +120,26 @@ class Database:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.lock = threading.Lock()
         self.conn.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        for table, col, ddl in MIGRATIONS:
+            have = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+            if col not in have:
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+        self.conn.executescript(INDEXES)
+        self.conn.commit()
+
+    def transaction(self, fn):
+        """fn(conn) ni bitta tranzaksiyada bajaradi; xato bo'lsa hammasi bekor qilinadi."""
+        with self.lock:
+            try:
+                res = fn(self.conn)
+                self.conn.commit()
+                return res
+            except Exception:
+                self.conn.rollback()
+                raise
 
     def run(self, sql: str, params: tuple, mode: str):
         with self.lock:
@@ -128,6 +163,10 @@ _db: Database | None = None
 def init(path: str) -> None:
     global _db
     _db = Database(path)
+
+
+async def transaction(fn):
+    return await asyncio.to_thread(_db.transaction, fn)
 
 
 async def execute(sql: str, params: tuple = ()) -> int:
@@ -243,7 +282,8 @@ async def delete_channel(cid: int) -> None:
 
 
 # ------------------------------------------------------------------ testlar va savollar
-TEST_FIELDS = {"title", "section", "topic", "minutes", "published", "daily_pool"}
+TEST_FIELDS = {"title", "section", "topic", "minutes", "published", "daily_pool", "code", "file_id", "file_kind",
+               "listed", "is_key"}
 
 
 async def create_test(title: str, section: str, topic: str, minutes: int) -> int:
@@ -263,8 +303,8 @@ async def get_test(tid: int) -> dict | None:
 async def list_tests(section: str | None = None, published_only: bool = True) -> list[dict]:
     sql = "SELECT t.*, (SELECT COUNT(*) FROM questions q WHERE q.test_id=t.id) AS qcount FROM tests t WHERE 1=1"
     params: list = []
-    if published_only:
-        sql += " AND t.published=1"
+    if published_only:  # foydalanuvchilar uchun: faqat nashr qilingan va ro'yxatda ko'rinadiganlar
+        sql += " AND t.published=1 AND t.listed=1"
     if section:
         sql += " AND t.section=?"
         params.append(section)
@@ -331,6 +371,47 @@ async def delete_question(qid: int) -> None:
     await execute("DELETE FROM questions WHERE id=?", (qid,))
 
 
+async def set_test_key(test_id: int, answers: list[int], nopts: int) -> int:
+    """Javoblar kalitidan savollar yaratadi (eski savollar o'chadi). Hammasi bitta tranzaksiyada."""
+    labels = json.dumps([chr(65 + i) for i in range(nopts)])
+
+    def work(conn) -> int:
+        conn.execute("DELETE FROM questions WHERE test_id=?", (test_id,))
+        for i, a in enumerate(answers, 1):
+            conn.execute(
+                "INSERT INTO questions(test_id, position, text, options, correct) VALUES(?,?,?,?,?)",
+                (test_id, i, f"{i}-savol", labels, a),
+            )
+        conn.execute("UPDATE tests SET is_key=1 WHERE id=?", (test_id,))
+        return len(answers)
+
+    return await transaction(work)
+
+
+# ------------------------------------------------------------------ kodlar
+async def code_owner(code: str) -> dict | None:
+    """Kod kimga tegishli: {'kind': 'test'|'material', 'row': {...}} yoki None."""
+    row = await one("SELECT * FROM tests WHERE code=?", (code,))
+    if row:
+        return {"kind": "test", "row": row}
+    row = await one("SELECT * FROM materials WHERE code=?", (code,))
+    if row:
+        return {"kind": "material", "row": row}
+    return None
+
+
+async def code_taken(code: str, kind: str | None = None, item_id: int | None = None) -> bool:
+    """Kod band bo'lsa True (o'zi biriktirilgan elementni hisobga olmaydi)."""
+    owner = await code_owner(code)
+    if owner is None:
+        return False
+    return not (kind == owner["kind"] and item_id == owner["row"]["id"])
+
+
+async def set_material_code(mid: int, code: str | None) -> None:
+    await execute("UPDATE materials SET code=? WHERE id=?", (code, mid))
+
+
 # ------------------------------------------------------------------ urinishlar
 def _att(row: dict | None) -> dict | None:
     if row:
@@ -385,7 +466,11 @@ async def record_answer(attempt_id: int, qid: int, chosen: int, is_correct: bool
     if is_correct:
         await execute("DELETE FROM mistakes WHERE user_id=? AND question_id=?", (user_id, qid))
     else:
-        await execute("INSERT OR IGNORE INTO mistakes(user_id, question_id) VALUES(?,?)", (user_id, qid))
+        await execute(
+            "INSERT OR IGNORE INTO mistakes(user_id, question_id) "
+            "SELECT ?, q.id FROM questions q JOIN tests t ON t.id=q.test_id WHERE q.id=? AND t.is_key=0",
+            (user_id, qid),
+        )
     return True
 
 
@@ -455,11 +540,12 @@ async def clear_mistakes(uid: int) -> None:
 async def daily_pool_ids() -> list[int]:
     rows = await many(
         "SELECT q.id FROM questions q JOIN tests t ON t.id=q.test_id "
-        "WHERE t.published=1 AND t.daily_pool=1 ORDER BY q.id"
+        "WHERE t.published=1 AND t.daily_pool=1 AND t.is_key=0 ORDER BY q.id"
     )
     if not rows:
         rows = await many(
-            "SELECT q.id FROM questions q JOIN tests t ON t.id=q.test_id WHERE t.published=1 ORDER BY q.id"
+            "SELECT q.id FROM questions q JOIN tests t ON t.id=q.test_id "
+            "WHERE t.published=1 AND t.is_key=0 ORDER BY q.id"
         )
     return [r["id"] for r in rows]
 

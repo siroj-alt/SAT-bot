@@ -1,13 +1,15 @@
 """Testlar: ro'yxat, yechish (taymer bilan), natija, xatolarni ko'rish, xatolar daftari bo'yicha mashq."""
 import random
 import time
+from urllib.parse import quote
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramForbiddenError
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, Message
 
 import db
+import qparser
 import scoring
 import texts
 from utils import btn, esc, fmt_clock, fmt_dur, kb_of, pager, paginate, safe_delete, send_with_photo, show
@@ -53,23 +55,83 @@ async def tests_list(c: CallbackQuery) -> None:
     await show(c, f"{texts.SECTIONS.get(section, '')} — testni tanlang:", kb_of(*rows))
 
 
+async def _card(test: dict, uid: int) -> tuple[str, object]:
+    best = (await db.best_percent_by_test(uid)).get(test["id"])
+    lines = [f"📝 <b>{esc(test['title'])}</b>", f"Bo'lim: {texts.SECTIONS.get(test['section'], '')}"]
+    if test["topic"]:
+        lines.append(f"Mavzu: {esc(test['topic'])}")
+    lines.append(f"Savollar: {test['qcount']} ta")
+    lines.append(f"⏰ Vaqt: {test['minutes']} daqiqa" if test["minutes"] else "⏰ Vaqt: cheklanmagan")
+    if test["file_id"]:
+        lines.append("📎 Test fayli bilan (boshlaganingizda yuboriladi)")
+    if best is not None:
+        lines.append(f"🏅 Sizning eng yaxshi natijangiz: {best}%")
+    rows = [[btn("▶️ Boshlash", f"tb:{test['id']}")]]
+    if test["listed"]:  # faqat kod bilan ochiladigan testni ulashish havolasi bilan tarqatib bo'lmaydi
+        rows.append([btn("📤 Ulashish", f"sh:{test['id']}")])
+    rows.append([btn("⬅️ Orqaga", f"tl:{test['section']}:0")])
+    return "\n".join(lines), kb_of(*rows)
+
+
 @router.callback_query(F.data.startswith("ts:"))
 async def test_card(c: CallbackQuery) -> None:
     test = await db.get_test(int(c.data.split(":")[1]))
     if not test or not test["published"]:
         await c.answer("Test topilmadi", show_alert=True)
         return
-    best = (await db.best_percent_by_test(c.from_user.id)).get(test["id"])
-    lines = [f"📝 <b>{esc(test['title'])}</b>", f"Bo'lim: {texts.SECTIONS.get(test['section'], '')}"]
-    if test["topic"]:
-        lines.append(f"Mavzu: {esc(test['topic'])}")
-    lines.append(f"Savollar: {test['qcount']} ta")
-    lines.append(f"⏰ Vaqt: {test['minutes']} daqiqa" if test["minutes"] else "⏰ Vaqt: cheklanmagan")
-    if best is not None:
-        lines.append(f"🏅 Sizning eng yaxshi natijangiz: {best}%")
     await c.answer()
-    await show(c, "\n".join(lines),
-               kb_of([btn("▶️ Boshlash", f"tb:{test['id']}")], [btn("⬅️ Orqaga", f"tl:{test['section']}:0")]))
+    text, kb = await _card(test, c.from_user.id)
+    await show(c, text, kb)
+
+
+async def open_shared(bot: Bot, uid: int, tid: int, via_code: bool = False) -> None:
+    """Havola yoki kod orqali kelgan foydalanuvchiga test kartasini yuboradi."""
+    test = await db.get_test(tid)
+    if (not test or not test["published"] or not test["qcount"]
+            or (not test["listed"] and not via_code)):
+        await bot.send_message(uid, "😕 Bu test topilmadi yoki hozir mavjud emas.")
+        return
+    text, kb = await _card(test, uid)
+    await bot.send_message(uid, text, reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("sh:"))
+async def share_test(c: CallbackQuery) -> None:
+    test = await db.get_test(int(c.data.split(":")[1]))
+    if not test or not test["published"] or not test["listed"]:
+        await c.answer("Bu testni ulashib bo'lmaydi", show_alert=True)
+        return
+    me = await c.bot.get_me()
+    link = f"https://t.me/{me.username}?start=test_{test['id']}"
+    msg = f"📝 {test['title']} — {me.first_name} botida test yeching!"
+    share_url = f"https://t.me/share/url?url={quote(link)}&text={quote(msg)}"
+    await c.answer()
+    await c.bot.send_message(
+        c.from_user.id,
+        f"📤 <b>{esc(test['title'])}</b> havolasi:\n\n{link}\n\nDo'stlaringizga yuboring.",
+        reply_markup=kb_of([InlineKeyboardButton(text="📤 Telegramda yuborish", url=share_url)]),
+    )
+
+
+async def send_test_file(bot: Bot, uid: int, test: dict) -> None:
+    if not test["file_id"]:
+        return
+    protect = (await db.get_setting("protect_all", "0")) == "1"
+    caption = f"📎 <b>{esc(test['title'])}</b>"
+    if test["file_kind"] == "photo":
+        await bot.send_photo(uid, test["file_id"], caption=caption, protect_content=protect)
+    else:
+        await bot.send_document(uid, test["file_id"], caption=caption, protect_content=protect)
+
+
+@router.callback_query(F.data.startswith("tf:"))
+async def resend_file(c: CallbackQuery) -> None:
+    test = await db.get_test(int(c.data.split(":")[1]))
+    if not test or not test["published"] or not test["file_id"]:
+        await c.answer("Fayl topilmadi", show_alert=True)
+        return
+    await c.answer()
+    await send_test_file(c.bot, c.from_user.id, test)
 
 
 # --------------------------------------------------------------------------- boshlash
@@ -120,7 +182,11 @@ async def _launch_test(c: CallbackQuery, test: dict) -> None:
     info = f"🚀 <b>{esc(test['title'])}</b> boshlandi!\nSavollar: {len(qs)} ta"
     if test["minutes"]:
         info += f"\n⏰ Vaqt: {test['minutes']} daqiqa"
+    if test["is_key"]:
+        info += ("\n\n✍️ Javoblarni tugmalar bilan belgilang yoki hammasini bitta xabarda yuboring.\n"
+                 + qparser.KEY_HELP)
     await c.bot.send_message(c.from_user.id, info)
+    await send_test_file(c.bot, c.from_user.id, test)
     await send_question(c.bot, await db.get_attempt(aid))
 
 
@@ -168,6 +234,7 @@ async def send_question(bot: Bot, att: dict) -> None:
         await send_question(bot, att)
         return
 
+    test = None
     if att["test_id"]:
         test = await db.get_test(att["test_id"])
         title = test["title"] if test else "Test"
@@ -178,14 +245,21 @@ async def send_question(bot: Bot, att: dict) -> None:
         head += " 🔁"
     if att["deadline"]:
         head += f"\n⏰ Tugash vaqti: <b>{fmt_clock(att['deadline'])}</b>"
-    options = "\n".join(f"<b>{LETTERS[i]})</b> {esc(o)}" for i, o in enumerate(q["options"]))
-    text = f"{head}\n\n{esc(q['text'])}\n\n{options}"
+    if test and test["is_key"]:  # variantlar faylda; botda faqat harflar
+        text = f"{head}\n\n<b>{esc(q['text'])}</b>\nJavobni tanlang 👇"
+        if cur == 0:
+            text += "\n\n✍️ Yoki hamma javoblarni bitta xabarda yuboring: <code>1A 2B 3C...</code>"
+    else:
+        options = "\n".join(f"<b>{LETTERS[i]})</b> {esc(o)}" for i, o in enumerate(q["options"]))
+        text = f"{head}\n\n{esc(q['text'])}\n\n{options}"
 
     aid = att["id"]
     answers = [btn(LETTERS[i], f"ans:{aid}:{q['id']}:{i}") for i in range(len(q["options"]))]
     extra = []
     if qids.count(q["id"]) == 1 and cur < len(qids) - 1:
         extra.append(btn("⏭ O'tkazish", f"sk:{aid}:{q['id']}"))
+    if test and test["file_id"]:
+        extra.append(btn("📎 Fayl", f"tf:{test['id']}"))
     extra.append(btn("🏁 Yakunlash", f"fin:{aid}"))
     await send_with_photo(bot, att["user_id"], text, q["photo_id"], kb_of(answers, extra))
 
@@ -329,12 +403,18 @@ async def review(c: CallbackQuery) -> None:
     qids = list(dict.fromkeys(att["question_ids"]))
     questions = await db.get_questions(qids)
     given = await db.attempt_answers(att["id"])
+    test = await db.get_test(att["test_id"]) if att["test_id"] else None
+    keyed = bool(test and test["is_key"])
     blocks = []
     for n, qid in enumerate(qids, 1):
         q = questions.get(qid)
         if not q or given.get(qid) == q["correct"]:
             continue
         chosen = given.get(qid)
+        if keyed:
+            mine = LETTERS[chosen] if chosen is not None else "—"
+            blocks.append(f"<b>{n}-savol:</b> sizniki {mine} · to'g'ri <b>{LETTERS[q['correct']]}</b>")
+            continue
         mine = f"{LETTERS[chosen]}) {esc(q['options'][chosen])}" if chosen is not None else "javob berilmagan"
         right = f"{LETTERS[q['correct']]}) {esc(q['options'][q['correct']])}"
         body = esc(q["text"])
@@ -347,15 +427,16 @@ async def review(c: CallbackQuery) -> None:
     if not blocks:
         await c.bot.send_message(c.from_user.id, "🎉 Xato yo'q!")
         return
+    sep = "\n" if keyed else "\n\n"
     chunk, size = [], 0
     for block in blocks:
         if chunk and size + len(block) > 3800:
-            await c.bot.send_message(c.from_user.id, "\n\n".join(chunk))
+            await c.bot.send_message(c.from_user.id, sep.join(chunk))
             chunk, size = [], 0
         chunk.append(block)
         size += len(block) + 2
     if chunk:
-        await c.bot.send_message(c.from_user.id, "\n\n".join(chunk))
+        await c.bot.send_message(c.from_user.id, sep.join(chunk))
 
 
 # --------------------------------------------------------------------------- xatolar daftari
@@ -399,3 +480,77 @@ async def mistakes_clear(c: CallbackQuery) -> None:
     await db.clear_mistakes(c.from_user.id)
     await c.answer("Daftar tozalandi")
     await show(c, "🗑 Xatolar daftari tozalandi.")
+
+
+# --------------------------------------------------------------------------- javoblarni matn bilan yuborish
+_pending: dict[int, tuple[int, dict[int, int]]] = {}  # user_id -> (urinish, hali tasdiqlanmagan javoblar)
+
+
+async def _grade_text(bot: Bot, att: dict, parsed: dict[int, int]) -> None:
+    qids = list(dict.fromkeys(att["question_ids"]))
+    questions = await db.get_questions(qids)
+    for pos, idx in parsed.items():
+        q = questions.get(qids[pos])
+        if q and idx < len(q["options"]):
+            await db.record_answer(att["id"], q["id"], idx, idx == q["correct"], att["user_id"])
+    await finish_and_show(bot, att["id"])
+
+
+async def handle_text_answers(m: Message, raw: str) -> bool:
+    """Foydalanuvchi kalitli testni yechayotgan bo'lsa, matnni javoblar sifatida tekshiradi.
+
+    Matn javob sifatida ishlangan bo'lsa True (xato xabari ham ishlov hisoblanadi), kalitli test yo'q bo'lsa False.
+    """
+    uid = m.from_user.id
+    att = await db.get_active_attempt(uid)
+    test = await db.get_test(att["test_id"]) if att and att["test_id"] else None
+    if not att or not test or not test["is_key"]:
+        return False
+    if await _expire_if_needed(m.bot, att):
+        return True
+    qids = list(dict.fromkeys(att["question_ids"]))
+    try:
+        parsed = qparser.parse_user_answers(raw, len(qids))
+    except qparser.AnswerFormatError as e:
+        await m.answer(f"❌ {e}\n\n{qparser.KEY_HELP}")
+        return True
+    first = await db.get_question(qids[0])
+    nopts = len(first["options"]) if first else 4
+    if any(idx >= nopts for idx in parsed.values()):
+        await m.answer(f"❌ Bu testda faqat {LETTERS[0]}–{LETTERS[nopts - 1]} variantlari bor.")
+        return True
+    given = await db.attempt_answers(att["id"])
+    answered = {i for i, qid in enumerate(qids) if qid in given} | set(parsed)
+    missing = len(qids) - len(answered)
+    if missing:
+        _pending[uid] = (att["id"], parsed)
+        await m.answer(
+            f"📝 {len(parsed)} ta javob qabul qilindi, testda {len(qids)} ta savol bor. "
+            f"Javobsiz {missing} ta savol xato hisoblanadi.\n\nTekshiraymi?",
+            reply_markup=kb_of([btn("✅ Tekshirish", "ta:ok"), btn("✏️ Qayta yuborish", "ta:no")]),
+        )
+        return True
+    await _grade_text(m.bot, att, parsed)
+    return True
+
+
+@router.callback_query(F.data == "ta:ok")
+async def text_answers_ok(c: CallbackQuery) -> None:
+    pend = _pending.pop(c.from_user.id, None)
+    await c.answer()
+    await safe_delete(c.message)
+    att = await db.get_attempt(pend[0]) if pend else None
+    if not att or att["user_id"] != c.from_user.id or att["finished_at"]:
+        await c.bot.send_message(c.from_user.id, "Bu so'rov eskirgan. Javoblarni qayta yuboring.")
+        return
+    if await _expire_if_needed(c.bot, att):
+        return
+    await _grade_text(c.bot, att, pend[1])
+
+
+@router.callback_query(F.data == "ta:no")
+async def text_answers_no(c: CallbackQuery) -> None:
+    _pending.pop(c.from_user.id, None)
+    await c.answer()
+    await safe_delete(c.message)
+    await c.bot.send_message(c.from_user.id, "✏️ Javoblarni qayta yuboring yoki tugmalar bilan davom eting.")

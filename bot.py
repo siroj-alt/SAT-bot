@@ -11,7 +11,8 @@ import auth
 import config
 import db
 import jobs
-from handlers import admin_channels, admin_main, admin_materials, admin_tests, common, extras, materials, menu, quiz
+from handlers import (admin_channels, admin_codes, admin_main, admin_materials, admin_tests, common, enter_code, extras, materials,
+                      menu, quiz)
 from middlewares import UserAndSubMiddleware
 
 
@@ -35,7 +36,9 @@ async def main() -> None:
     # Tartib muhim: avval /start, /cancel va menyu tugmalari (ular yarim qolgan amalni bekor qiladi),
     # keyin tugmalar (callback) va holatga bog'liq (FSM) ishlovchilar.
     for r in (common.router, menu.router, quiz.router, materials.router, extras.router,
-              admin_main.router, admin_channels.router, admin_tests.router, admin_materials.router):
+              admin_main.router, admin_channels.router, admin_codes.router, admin_tests.router,
+              admin_materials.router,
+              enter_code.router):  # enter_code ENG OXIRIDA: u holatsiz matnni ushlaydi
         dp.include_router(r)
 
     await bot.delete_webhook(drop_pending_updates=False)
