@@ -54,8 +54,12 @@ Bot kanalda admin bo'lmasa, tekshiruv ishlamaydi va foydalanuvchilar bloklanmayd
 1. `/admin` → 📝 Testlar → ➕ Yangi test (nom, bo'lim, vaqt).
 2. Test kartasida **📎 Fayl** → PDF yoki rasm yuboring.
 3. **🧮 Javoblar kaliti** → to'g'ri javoblarni yuboring: `1A 2B 3C 4D` yoki `ABCDABCD` (5-variant uchun E ham bo'ladi).
+   - **Son javobli savol** (variantsiz, SAT «grid-in»): `raqam=javob`, masalan `1A 2B 3=12 4=3/4 5=-0.5`.
+   - **Bir javobning bir necha shakli**: `|` bilan, masalan `6=1/3|0.333|0.3333`. `1/2` deb yozsangiz `0.5`, `.5`, `2/4` ham avtomatik to'g'ri hisoblanadi (bot sonning qiymatini solishtiradi).
 4. **🔑 Kod** → 🎲 Avto kod (yoki o'zingiz yozing) → **✅ Nashr qilish**.
 5. Kodni o'quvchilarga bering: ular botga kodni yozadi (yoki «🔑 Kod kiritish») — test kartasi chiqadi.
+
+Son javobli savolda o'quvchi tugma o'rniga javobning o'zini yozadi (`12`, `3/4`, `0.75`) yoki hamma javobni bitta xabarda: `1A 2=12 3=3/4`. O'nlik vergul ham bo'ladi (`0,5`).
 
 O'quvchi testni boshlaganda fayl yuboriladi; javobni har savol ostidagi tugmalar bilan yoki bir xabarda matn bilan yuboradi (`1A 2B 3C...`). Javoblar to'liq bo'lmasa, bot tasdiq so'raydi (javobsiz savollar xato hisoblanadi). Kalitli testlar xatolar daftariga va kunlik savolga qo'shilmaydi.
 

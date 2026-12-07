@@ -391,7 +391,9 @@ async def key_save(m: Message, state: FSMContext) -> None:
     note = "" if t["file_id"] else "\n📎 Endi «Fayl» tugmasi orqali test faylini biriktiring."
     if not t["published"]:
         note += "\n✅ Tayyor bo'lsa, «Nashr qilish» ni bosing."
-    await m.answer(f"✅ Kalit saqlandi: <b>{n}</b> ta savol ({'A–' + chr(64 + qparser.options_for(answers))}).{note}\n\n"
+    n_open = sum(1 for x in answers if isinstance(x, list))
+    kinds = f"{n - n_open} ta A–{chr(64 + qparser.options_for(answers))} variantli" + (f", {n_open} ta son javobli" if n_open else "")
+    await m.answer(f"✅ Kalit saqlandi: <b>{n}</b> ta savol ({kinds}).{note}\n\n"
                    + view[0], reply_markup=view[1])
 
 
@@ -413,7 +415,8 @@ async def _render_questions(c: CallbackQuery, tid: int, page: int) -> None:
     rows = []
     for q in chunk:
         preview = esc(q["text"].replace("\n", " ")[:70])
-        lines.append(f"<b>{q['position']}.</b> {'🖼 ' if q['photo_id'] else ''}{preview} → <b>{LETTERS[q['correct']]}</b>")
+        right = esc(" | ".join(q["accepted"])) if q["accepted"] else LETTERS[q["correct"]]
+        lines.append(f"<b>{q['position']}.</b> {'🖼 ' if q['photo_id'] else ''}{preview} → <b>{right}</b>")
         rows.append([btn(f"🗑 {q['position']}-savolni o'chirish", f"a:qd:{q['id']}:{tid}")])
     rows.append(pager(f"a:tql:{tid}", page, pages))
     rows.append([btn("⬅️ Test", f"a:t:{tid}")])

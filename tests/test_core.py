@@ -289,3 +289,47 @@ def test_migration_keeps_old_data(tmp_path):
         db.init(path)  # ikkinchi marta ishga tushirish xato bermaydi
 
     run(go())
+
+
+def test_numeric_answers():
+    key = qparser.parse_answer_key("1A 2B 3=12 4=3/4 5=-0.5 6=1/3 | 0.333|0.3333")
+    assert key == [0, 1, ["12"], ["3/4"], ["-0.5"], ["1/3", "0.333", "0.3333"]]
+    assert qparser.options_for(key) == 4
+    assert qparser.parse_answer_key("1=0,5 2A") == [["0.5"], 0]
+    for bad in ("1=abc", "3-12", "1=1/0x", "1A 3=5"):
+        try:
+            qparser.parse_answer_key(bad)
+            raise AssertionError(f"rad etilishi kerak edi: {bad!r}")
+        except qparser.AnswerFormatError:
+            pass
+    ok = qparser.is_correct_text
+    # bir javobning turli yozilishi
+    assert ok("0.5", ["1/2"]) and ok(".5", ["1/2"]) and ok("2/4", ["1/2"]) and ok("0,5", ["1/2"])
+    assert ok("12.0", ["12"]) and ok("+12", ["12"]) and ok("-3/2", ["-1.5"])
+    # qo'shimcha shakllar faqat aytilganda
+    assert not ok("0.33", ["1/3"]) and ok("0.333", ["1/3", "0.333"])
+    assert not ok("abc", ["1"]) and not ok("1/0", ["1"]) and not ok("", ["1"])
+    # o'quvchi javoblari
+    assert qparser.parse_user_answers("1A 2=12 3=3/4", 3, {1, 2}) == {0: 0, 1: "12", 2: "3/4"}
+    for bad, op in (("1A 2B", {1}), ("ABC", {1}), ("1=5", set()), ("1=1/2|0.5", {0})):
+        try:
+            qparser.parse_user_answers(bad, 3, op)
+            raise AssertionError(f"rad etilishi kerak edi: {bad!r}")
+        except qparser.AnswerFormatError:
+            pass
+
+
+def test_db_numeric_key(tmp_path):
+    async def go():
+        db.init(str(tmp_path / "n.db"))
+        tid = await db.create_test("Mock", "math", "", 0)
+        assert await db.set_test_key(tid, [0, ["1/2", "0.5"], 2], 4) == 3
+        qs = await db.list_questions(tid)
+        assert qs[0]["accepted"] is None and qs[1]["accepted"] == ["1/2", "0.5"] and qs[1]["options"] == []
+        await db.upsert_user(1, "A", None)
+        aid = await db.create_attempt(1, tid, "test", [q["id"] for q in qs])
+        assert await db.record_answer(aid, qs[1]["id"], -1, True, 1, text="0.5")
+        assert await db.attempt_answer_texts(aid) == {qs[1]["id"]: "0.5"}
+        assert (await db.finish_attempt(aid))["correct"] == 1
+
+    run(go())

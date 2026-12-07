@@ -184,7 +184,7 @@ async def _launch_test(c: CallbackQuery, test: dict) -> None:
         info += f"\n⏰ Vaqt: {test['minutes']} daqiqa"
     if test["is_key"]:
         info += ("\n\n✍️ Javoblarni tugmalar bilan belgilang yoki hammasini bitta xabarda yuboring.\n"
-                 + qparser.KEY_HELP)
+                 + qparser.USER_HELP)
     await c.bot.send_message(c.from_user.id, info)
     await send_test_file(c.bot, c.from_user.id, test)
     await send_question(c.bot, await db.get_attempt(aid))
@@ -245,10 +245,14 @@ async def send_question(bot: Bot, att: dict) -> None:
         head += " 🔁"
     if att["deadline"]:
         head += f"\n⏰ Tugash vaqti: <b>{fmt_clock(att['deadline'])}</b>"
-    if test and test["is_key"]:  # variantlar faylda; botda faqat harflar
-        text = f"{head}\n\n<b>{esc(q['text'])}</b>\nJavobni tanlang 👇"
+    if test and test["is_key"]:  # variantlar faylda; botda faqat harflar yoki son javob
+        if q["accepted"]:
+            text = (f"{head}\n\n<b>{esc(q['text'])}</b>\n🔢 Javobni son bilan yozing "
+                    f"(masalan: <code>12</code>, <code>3/4</code> yoki <code>0.75</code>)")
+        else:
+            text = f"{head}\n\n<b>{esc(q['text'])}</b>\nJavobni tanlang 👇"
         if cur == 0:
-            text += "\n\n✍️ Yoki hamma javoblarni bitta xabarda yuboring: <code>1A 2B 3C...</code>"
+            text += "\n\n✍️ Yoki hamma javoblarni bitta xabarda yuboring: <code>1A 2B 3=12...</code>"
     else:
         options = "\n".join(f"<b>{LETTERS[i]})</b> {esc(o)}" for i, o in enumerate(q["options"]))
         text = f"{head}\n\n{esc(q['text'])}\n\n{options}"
@@ -403,12 +407,19 @@ async def review(c: CallbackQuery) -> None:
     qids = list(dict.fromkeys(att["question_ids"]))
     questions = await db.get_questions(qids)
     given = await db.attempt_answers(att["id"])
+    texts = await db.attempt_answer_texts(att["id"])
     test = await db.get_test(att["test_id"]) if att["test_id"] else None
     keyed = bool(test and test["is_key"])
     blocks = []
     for n, qid in enumerate(qids, 1):
         q = questions.get(qid)
-        if not q or given.get(qid) == q["correct"]:
+        if not q or given.get(qid) == q["correct"] and not q["accepted"]:
+            continue
+        if q["accepted"]:  # son javobli savol
+            if qid in texts and qparser.is_correct_text(texts[qid], q["accepted"]):
+                continue
+            mine = esc(texts[qid]) if qid in texts else "—"
+            blocks.append(f"<b>{n}-savol:</b> sizniki {mine} · to'g'ri <b>{esc(' yoki '.join(q['accepted']))}</b>")
             continue
         chosen = given.get(qid)
         if keyed:
@@ -483,17 +494,44 @@ async def mistakes_clear(c: CallbackQuery) -> None:
 
 
 # --------------------------------------------------------------------------- javoblarni matn bilan yuborish
-_pending: dict[int, tuple[int, dict[int, int]]] = {}  # user_id -> (urinish, hali tasdiqlanmagan javoblar)
+_pending: dict[int, tuple[int, dict[int, "qparser.UserAnswer"]]] = {}  # user_id -> (urinish, tasdiqlanmagan javoblar)
 
 
-async def _grade_text(bot: Bot, att: dict, parsed: dict[int, int]) -> None:
+async def _record(att: dict, q: dict, ans) -> bool:
+    """Bitta javobni tekshirib saqlaydi. ans: variant indeksi (int) yoki son matni (str)."""
+    if q["accepted"]:
+        return await db.record_answer(att["id"], q["id"], -1, qparser.is_correct_text(ans, q["accepted"]),
+                                      att["user_id"], text=ans)
+    return await db.record_answer(att["id"], q["id"], ans, ans == q["correct"], att["user_id"])
+
+
+async def _grade_text(bot: Bot, att: dict, parsed: dict[int, "qparser.UserAnswer"]) -> None:
     qids = list(dict.fromkeys(att["question_ids"]))
     questions = await db.get_questions(qids)
-    for pos, idx in parsed.items():
+    for pos, ans in parsed.items():
         q = questions.get(qids[pos])
-        if q and idx < len(q["options"]):
-            await db.record_answer(att["id"], q["id"], idx, idx == q["correct"], att["user_id"])
+        if q and (isinstance(ans, str) or ans < len(q["options"])):
+            await _record(att, q, ans)
     await finish_and_show(bot, att["id"])
+
+
+async def _answer_current_open(m: Message, att: dict, raw: str) -> bool:
+    """Tugmalar bilan yechayotganda son javobli savolga faqat javobni yozish (masalan «12» yoki «3/4»)."""
+    if len(raw.split()) != 1 or qparser.normalize_number(raw) is None:
+        return False
+    qids = att["question_ids"]
+    if att["current"] >= len(qids):
+        return False
+    q = await db.get_question(qids[att["current"]])
+    if not q or not q["accepted"]:
+        return False
+    value = qparser.normalize_number(raw)
+    if not await _record(att, q, value):
+        return True
+    await db.set_attempt_progress(att["id"], att["current"] + 1)
+    att["current"] += 1
+    await send_question(m.bot, att)
+    return True
 
 
 async def handle_text_answers(m: Message, raw: str) -> bool:
@@ -508,17 +546,22 @@ async def handle_text_answers(m: Message, raw: str) -> bool:
         return False
     if await _expire_if_needed(m.bot, att):
         return True
+    if await _answer_current_open(m, att, raw):
+        return True
     qids = list(dict.fromkeys(att["question_ids"]))
+    questions = await db.get_questions(qids)
+    open_pos = {i for i, qid in enumerate(qids) if questions.get(qid) and questions[qid]["accepted"]}
     try:
-        parsed = qparser.parse_user_answers(raw, len(qids))
+        parsed = qparser.parse_user_answers(raw, len(qids), open_pos)
     except qparser.AnswerFormatError as e:
-        await m.answer(f"❌ {e}\n\n{qparser.KEY_HELP}")
+        await m.answer(f"❌ {e}\n\n{qparser.USER_HELP}")
         return True
-    first = await db.get_question(qids[0])
-    nopts = len(first["options"]) if first else 4
-    if any(idx >= nopts for idx in parsed.values()):
-        await m.answer(f"❌ Bu testda faqat {LETTERS[0]}–{LETTERS[nopts - 1]} variantlari bor.")
-        return True
+    for pos, ans in parsed.items():
+        if isinstance(ans, int):
+            nopts = len(questions[qids[pos]]["options"])
+            if ans >= nopts:
+                await m.answer(f"❌ {pos + 1}-savolda faqat {LETTERS[0]}–{LETTERS[nopts - 1]} variantlari bor.")
+                return True
     given = await db.attempt_answers(att["id"])
     answered = {i for i, qid in enumerate(qids) if qid in given} | set(parsed)
     missing = len(qids) - len(answered)

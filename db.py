@@ -103,6 +103,8 @@ MIGRATIONS = [
     ("tests", "listed", "INTEGER NOT NULL DEFAULT 1"),
     ("tests", "is_key", "INTEGER NOT NULL DEFAULT 0"),
     ("materials", "code", "TEXT"),
+    ("questions", "accepted", "TEXT"),
+    ("attempt_answers", "answer_text", "TEXT"),
 ]
 INDEXES = """
 CREATE UNIQUE INDEX IF NOT EXISTS idx_tests_code ON tests(code) WHERE code IS NOT NULL;
@@ -331,6 +333,8 @@ async def best_percent_by_test(uid: int) -> dict[int, int]:
 def _q(row: dict | None) -> dict | None:
     if row:
         row["options"] = json.loads(row["options"])
+        acc = row.get("accepted")
+        row["accepted"] = json.loads(acc) if acc else None  # son javobli savol: qabul qilinadigan shakllar
     return row
 
 
@@ -371,17 +375,26 @@ async def delete_question(qid: int) -> None:
     await execute("DELETE FROM questions WHERE id=?", (qid,))
 
 
-async def set_test_key(test_id: int, answers: list[int], nopts: int) -> int:
-    """Javoblar kalitidan savollar yaratadi (eski savollar o'chadi). Hammasi bitta tranzaksiyada."""
+async def set_test_key(test_id: int, answers: list, nopts: int) -> int:
+    """Javoblar kalitidan savollar yaratadi (eski savollar o'chadi). Hammasi bitta tranzaksiyada.
+
+    answers elementi: int (variant indeksi) yoki list[str] (son javobning qabul qilinadigan shakllari).
+    """
     labels = json.dumps([chr(65 + i) for i in range(nopts)])
 
     def work(conn) -> int:
         conn.execute("DELETE FROM questions WHERE test_id=?", (test_id,))
         for i, a in enumerate(answers, 1):
-            conn.execute(
-                "INSERT INTO questions(test_id, position, text, options, correct) VALUES(?,?,?,?,?)",
-                (test_id, i, f"{i}-savol", labels, a),
-            )
+            if isinstance(a, list):
+                conn.execute(
+                    "INSERT INTO questions(test_id, position, text, options, correct, accepted) VALUES(?,?,?,?,?,?)",
+                    (test_id, i, f"{i}-savol", "[]", 0, json.dumps(a)),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO questions(test_id, position, text, options, correct) VALUES(?,?,?,?,?)",
+                    (test_id, i, f"{i}-savol", labels, a),
+                )
         conn.execute("UPDATE tests SET is_key=1 WHERE id=?", (test_id,))
         return len(answers)
 
@@ -455,11 +468,16 @@ async def expired_attempts(now: float) -> list[dict]:
     )
 
 
-async def record_answer(attempt_id: int, qid: int, chosen: int, is_correct: bool, user_id: int) -> bool:
-    """Javobni saqlaydi (bir savolga bir marta). Xato bo'lsa xatolar daftariga qo'shadi."""
+async def record_answer(attempt_id: int, qid: int, chosen: int, is_correct: bool, user_id: int,
+                        text: str | None = None) -> bool:
+    """Javobni saqlaydi (bir savolga bir marta). Xato bo'lsa xatolar daftariga qo'shadi.
+
+    Son javobli savolda chosen=-1, o'quvchi yozgan javob esa text'da saqlanadi.
+    """
     n = await execute(
-        "INSERT OR IGNORE INTO attempt_answers(attempt_id, question_id, chosen, is_correct) VALUES(?,?,?,?)",
-        (attempt_id, qid, chosen, int(is_correct)),
+        "INSERT OR IGNORE INTO attempt_answers(attempt_id, question_id, chosen, is_correct, answer_text) "
+        "VALUES(?,?,?,?,?)",
+        (attempt_id, qid, chosen, int(is_correct), text),
     )
     if not n:
         return False
@@ -477,6 +495,12 @@ async def record_answer(attempt_id: int, qid: int, chosen: int, is_correct: bool
 async def attempt_answers(aid: int) -> dict[int, int]:
     rows = await many("SELECT question_id, chosen FROM attempt_answers WHERE attempt_id=?", (aid,))
     return {r["question_id"]: r["chosen"] for r in rows}
+
+
+async def attempt_answer_texts(aid: int) -> dict[int, str]:
+    """Son javobli savollarda o'quvchi yozgan javoblar."""
+    rows = await many("SELECT question_id, answer_text FROM attempt_answers WHERE attempt_id=? AND answer_text IS NOT NULL", (aid,))
+    return {r["question_id"]: r["answer_text"] for r in rows}
 
 
 async def finish_attempt(aid: int) -> dict | None:
